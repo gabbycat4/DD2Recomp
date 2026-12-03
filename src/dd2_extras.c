@@ -284,14 +284,36 @@ static double s_phase;            /* fraction of a frame since the machine frame
  * period: it is drawn from where it was, never ahead of where the game put it
  * ("glide behind"). A character the matching is unsure of is drawn where the
  * game drew it. Sprites move with the smoothed camera, so standing ones stay
- * put on the floor. */
-enum { CS_PERIOD = 2, CS_REACH = 12, CS_MAX_GLIDE = 8, CS_MAX_SPRITES = 60 };
-typedef struct { int y, tile, attr, x, ch; } CsSprite;
-typedef struct { double gx, gy; int t; bool ok; int from; } CsChar;   /* from: matched previous character, -1 */
+ * put on the floor.
+ *
+ * Dec 3 (oam_dec3.log / scroll_dec3.log, replayed by tools/glide_replay.c):
+ * - DD2 places its sprites with the PREVIOUS frame's horizontal camera: a
+ *   weapon on the floor keeps its screen X on the frame the camera steps and
+ *   follows a frame later (111 of 115 steps). Matched against this frame's
+ *   camera it seemed to hop +2/-2 px and swayed up to 1.3 px over the floor
+ *   (the "flickering" whip and knives). The match uses the camera the sprites
+ *   were placed with, and they are drawn s_lagdx px left so they sit on this
+ *   frame's background. Vertical: same frame (no delay).
+ * - A runner's pose change moves one body piece 1 px against the others
+ *   (2 of 3 = 67% agreed, under the old 70%): the whole character dropped
+ *   its glide, jumped up to 3.4 px and stood still for 2 frames on every
+ *   stride ("strange running feet"). Pieces within CS_TOL px of the movement
+ *   now agree, and CS_AGREE (60%) is enough.
+ * - A sprite touching no other piece of its group (a knife lying next to an
+ *   enemy's feet) is an object of its own, not part of the enemy.
+ * - Two characters the list order joined (one jumping above another) are
+ *   split where their matched pieces come from two previous characters. */
+enum { CS_PERIOD = 2, CS_REACH = 12, CS_MAX_GLIDE = 8, CS_MAX_SPRITES = 60,
+       CS_TOUCH = 2, CS_TOL = 1, CS_AGREE = 6 /* tenths of the matched pieces */,
+       CS_LAG_MAX = 4 /* largest camera step the sprites trail by a frame */ };
+typedef struct { int y, tile, attr, x, ch; int mx, my, pc; bool mv; } CsSprite;   /* mv: matched, moved mx,my, from previous character pc */
+typedef struct { double gx, gy; int t; bool ok; int from; bool split; } CsChar;   /* from: matched previous character, -1 */
 static CsSprite s_cs[64], s_cs_prev[64];
 static CsChar   s_cc[64], s_cc_prev[64];
 static int      s_cs_n, s_cs_prev_n, s_cc_n;
-static long     s_wx, s_wy, s_prev_wx, s_prev_wy;   /* the real camera, unwrapped */
+static long     s_wx, s_wy, s_prev_wx, s_prev_wy;   /* the camera the sprites were placed with, unwrapped */
+static long     s_cam;                              /* the real horizontal camera, unwrapped */
+static int      s_lagdx;                            /* this frame's camera step the sprites do not have yet */
 static bool     s_cs_valid, s_cs_prev_valid;
 static int      s_charsmooth_saved = 1, s_charsmooth = 1;
 
@@ -299,6 +321,18 @@ static double cs_left(const CsChar *c, double t)    /* fraction of the glide sti
 {
     double f = 1.0 - t / CS_PERIOD;
     return c->ok && f > 0 ? f : 0;
+}
+
+static bool cs_touch(const CsSprite *a, const CsSprite *b)
+{
+    return a->x <= b->x + 8 + CS_TOUCH && b->x <= a->x + 8 + CS_TOUCH &&
+           a->y <= b->y + 16 + CS_TOUCH && b->y <= a->y + 16 + CS_TOUCH;
+}
+
+static int cs_new_char(bool split)
+{
+    s_cc[s_cc_n] = (CsChar){ 0, 0, 0, false, -1, split };
+    return s_cc_n++;
 }
 
 static void char_frame(bool on, int dx, int dy)
@@ -310,8 +344,11 @@ static void char_frame(bool on, int dx, int dy)
     s_prev_wx = s_wx; s_prev_wy = s_wy;
     s_cs_n = s_cc_n = 0;
     s_cs_valid = false;
-    if (!on || !s_charsmooth) { s_wx = s_wy = 0; return; }
-    s_wx += dx; s_wy += dy;
+    if (!on || !s_charsmooth) { s_wx = s_wy = s_cam = 0; s_lagdx = 0; return; }
+    if (dx >= -CS_LAG_MAX && dx <= CS_LAG_MAX) { s_wx = s_cam; s_lagdx = dx; }
+    else { s_wx = s_cam + dx; s_lagdx = 0; }        /* a cut: no previous camera to trail */
+    s_cam += dx;
+    s_wy += dy;
 
     /* The forward list (DD2 writes it forwards and backwards on alternate frames). */
     const uint8_t *oam = cyc_render_oam();
@@ -319,23 +356,22 @@ static void char_frame(bool on, int dx, int dy)
         int slot = s_oam_backwards ? 63 - k : k;
         const uint8_t *o = oam + slot * 4;
         if (o[0] >= 0xEF) continue;
-        s_cs[s_cs_n++] = (CsSprite){ o[0], o[1], o[2], o[3], 0 };
+        s_cs[s_cs_n++] = (CsSprite){ o[0], o[1], o[2], o[3], 0, 0, 0, -1, false };
     }
     if (s_cs_n == 0 || s_cs_n >= CS_MAX_SPRITES) { s_cs_n = 0; return; }   /* menus, title */
     s_cs_valid = true;
     for (int i = 0; i < s_cs_n; ++i) {
         const CsSprite *a = &s_cs[i], *b = i ? &s_cs[i - 1] : NULL;
-        if (!b || a->y < b->y - 2 || abs(a->x - b->x) > 24) s_cc[s_cc_n++] = (CsChar){ 0, 0, 0, false, -1 };
+        if (!b || a->y < b->y - 2 || abs(a->x - b->x) > 24) cs_new_char(false);
         s_cs[i].ch = s_cc_n - 1;
     }
-    if (!s_cs_prev_valid) return;                      /* nothing to match: all where the game put them */
+    int listed = s_cc_n;                               /* groups in list order: c, c + 1 are neighbours */
 
-    for (int c = 0; c < s_cc_n; ++c) {
-        int mdx[64], mdy[64], mch[64], m = 0;
+    /* Every sprite's nearest copy (same tile and attributes) in the previous frame. */
+    if (s_cs_prev_valid)
         for (int i = 0; i < s_cs_n; ++i) {
-            if (s_cs[i].ch != c) continue;
-            const CsSprite *a = &s_cs[i];
-            int best = -1, bd = 1 << 30, bx = 0, by = 0;
+            CsSprite *a = &s_cs[i];
+            int bd = 1 << 30;
             for (int j = 0; j < s_cs_prev_n; ++j) {
                 const CsSprite *b = &s_cs_prev[j];
                 if (b->tile != a->tile || b->attr != a->attr) continue;
@@ -343,26 +379,69 @@ static void char_frame(bool on, int dx, int dy)
                 int ddy = (int)((a->y + s_wy) - (b->y + s_prev_wy));
                 if (abs(ddx) > CS_REACH || abs(ddy) > CS_REACH) continue;
                 int d = abs(ddx) + abs(ddy);
-                if (d < bd) { bd = d; best = j; bx = ddx; by = ddy; }
+                if (d < bd) { bd = d; a->mv = true; a->mx = ddx; a->my = ddy; a->pc = b->ch; }
             }
-            if (best >= 0) { mdx[m] = bx; mdy[m] = by; mch[m] = s_cs_prev[best].ch; ++m; }
         }
+
+    /* A sprite touching no other piece of its group is an object of its own. */
+    for (int i = 0; i < s_cs_n; ++i) {
+        bool mates = false, touching = false;
+        for (int j = 0; j < s_cs_n && !touching; ++j) {
+            if (j == i || s_cs[j].ch != s_cs[i].ch) continue;
+            mates = true;
+            touching = cs_touch(&s_cs[i], &s_cs[j]);
+        }
+        if (mates && !touching) s_cs[i].ch = cs_new_char(true);
+    }
+
+    /* Two characters in one group: matched pieces from two previous
+     * characters (3 or more each). Split in list order where it changes. */
+    if (s_cs_prev_valid)
+        for (int c = 0, groups = s_cc_n; c < groups; ++c) {
+            int cnt[64] = { 0 }, big = 0;
+            for (int i = 0; i < s_cs_n; ++i)
+                if (s_cs[i].ch == c && s_cs[i].mv && ++cnt[s_cs[i].pc] == 3) ++big;
+            if (big < 2) continue;
+            s_cc[c].split = true;
+            int cur = -1, to = c;
+            for (int i = 0; i < s_cs_n; ++i) {
+                CsSprite *a = &s_cs[i];
+                if (a->ch != c) continue;
+                bool known = a->mv && cnt[a->pc] >= 3;
+                if (known && cur >= 0 && a->pc != cur) to = cs_new_char(true);
+                if (known) cur = a->pc;
+                a->ch = to;
+            }
+        }
+    if (!s_cs_prev_valid) return;                      /* nothing to match: all where the game put them */
+
+    for (int c = 0; c < s_cc_n; ++c) {
+        int idx[64], m = 0;
+        for (int i = 0; i < s_cs_n; ++i)
+            if (s_cs[i].ch == c && s_cs[i].mv) idx[m++] = i;
         if (!m) continue;                              /* new or redrawn: where the game put it */
-        int top = 0, topn = 0;
+        int top = -1, topn = 0, topx = 0;
         for (int a = 0; a < m; ++a) {
-            int n = 0;
-            for (int b = 0; b < m; ++b) n += mdx[b] == mdx[a] && mdy[b] == mdy[a];
-            if (n > topn) { topn = n; top = a; }
+            const CsSprite *p = &s_cs[idx[a]];
+            int n = 0, exact = 0;
+            for (int b = 0; b < m; ++b) {
+                const CsSprite *q = &s_cs[idx[b]];
+                if (q->pc != p->pc || abs(q->mx - p->mx) > CS_TOL || abs(q->my - p->my) > CS_TOL) continue;
+                ++n;
+                exact += q->mx == p->mx && q->my == p->my;
+            }
+            if (n > topn || (n == topn && exact > topx)) { topn = n; topx = exact; top = idx[a]; }
         }
-        if (topn * 10 < m * 7) continue;               /* pieces disagree: two characters, or tearing */
-        const CsChar *prev = &s_cc_prev[mch[top]];
-        s_cc[c].from = mch[top];
+        if (topn * 10 < m * CS_AGREE) continue;        /* pieces disagree: two characters, or tearing */
+        const CsSprite *tp = &s_cs[top];
+        const CsChar *prev = &s_cc_prev[tp->pc];
+        s_cc[c].from = tp->pc;
         int t = prev->t + 1;
         double left = cs_left(prev, t);
         CsChar *cur = &s_cc[c];
-        if (mdx[top] || mdy[top]) {
-            cur->gx = mdx[top] + prev->gx * left;
-            cur->gy = mdy[top] + prev->gy * left;
+        if (tp->mx || tp->my) {
+            cur->gx = tp->mx + prev->gx * left;
+            cur->gy = tp->my + prev->gy * left;
             cur->t = 0;
         } else {
             cur->gx = prev->ok ? prev->gx : 0;
@@ -374,9 +453,10 @@ static void char_frame(bool on, int dx, int dy)
 
     /* A character the split cut in two (a body lying down, a held weapon) is
      * two touching pieces next to each other in the list. If one glides and
-     * the other is unsure, it would tear: neither glides this frame. */
-    for (int c = 0; c + 1 < s_cc_n; ++c) {
-        if (s_cc[c].ok == s_cc[c + 1].ok) continue;
+     * the other is unsure, it would tear: neither glides this frame. Groups
+     * split off above are separate objects and skip this. */
+    for (int c = 0; c + 1 < listed; ++c) {
+        if (s_cc[c].split || s_cc[c + 1].split || s_cc[c].ok == s_cc[c + 1].ok) continue;
         int a0 = 999, a1 = -1, ay0 = 999, ay1 = -1, b0 = 999, b1 = -1, by0 = 999, by1 = -1;
         for (int i = 0; i < s_cs_n; ++i) {
             const CsSprite *q = &s_cs[i];
@@ -388,7 +468,7 @@ static void char_frame(bool on, int dx, int dy)
             if (q->y < *y0) *y0 = q->y;
             if (q->y + 16 > *y1) *y1 = q->y + 16;
         }
-        if (a0 > b1 || b0 > a1 || ay0 > by1 || by0 > ay1) continue;
+        if (a1 < 0 || b1 < 0 || a0 > b1 || b0 > a1 || ay0 > by1 || by0 > ay1) continue;
         s_cc[c].ok = s_cc[c + 1].ok = false;
         s_cc[c].gx = s_cc[c].gy = s_cc[c + 1].gx = s_cc[c + 1].gy = 0;
     }
@@ -414,7 +494,7 @@ static void char_draw(uint32_t *out, const uint8_t *op, int ow, int oh, int k, C
         const CsSprite *sp = &s_cs[i];
         const CsChar *ch = &s_cc[sp->ch];
         double left = cs_left(ch, ch->t + s_phase);
-        int x0 = sp->x * k + (int)lround((fx - ch->gx * left) * k) - c.left * k;
+        int x0 = sp->x * k + (int)lround((fx - s_lagdx - ch->gx * left) * k) - c.left * k;
         int y0 = (sp->y + 1) * k + (int)lround((fy - ch->gy * left) * k) - c.top * k;
         unsigned attr = (unsigned)sp->attr;
         for (int r = 0; r < rows; ++r) {
@@ -571,7 +651,10 @@ static const uint32_t *present(void *ctx, int *width, int *height)
             out[x] = px;
         }
     }
-    if (glide) char_draw(s_big, s_big_op, ow, oh, k, c, fx, fy, s_top, last);
+    /* Sprites down to the last playfield line, as the NES draws them (y1 - 1:
+     * the line the HUD split fix fills from the line above). Dec 3: they
+     * stopped one line early (last), cutting feet at the bottom edge. */
+    if (glide) char_draw(s_big, s_big_op, ow, oh, k, c, fx, fy, s_top, y1 - 1);
     *width = last_w = ow;
     *height = last_h = oh;
     have_last = true;

@@ -1,0 +1,67 @@
+# ============================================================
+# Double Dragon II - Dec 3 - Step 0: newer engine + first logs
+# Every text line starts with # so the whole block pastes into fish.
+# Plan: ~/Projects/MM2_lessons_Dec3.txt, section 5.
+# ============================================================
+
+# ---- 1. Move DD2's engine from 23b4b22 (Nov 21) to a24b60f (MM2 v2.1.2) ----
+# Brings: GPU-layer hook, virtual-pad fix (Vocalinux double presses),
+# half-rate fix (menus stuck at 120), 60 Hz TV pacing + VSync lock.
+# Claude compile-checked dd2_extras.c and dd2_smooth.c against it: no changes needed.
+cd ~/Projects/DD2Recomp
+git -C nesrecomp fetch origin dd2-240hz
+git -C nesrecomp checkout a24b60f
+git -C nesrecomp submodule update --init --recursive
+git -C nesrecomp log --oneline -1
+# Should print: a24b60f Window: VSync lock ...
+
+# ---- 2. Build ----
+cmake -S . -B build-play -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-play --parallel
+# Build error? Send it to Claude.
+
+# ---- 3. One run, ~2 minutes, at 240 (your normal settings) ----
+# Logs only; nothing here slows the game (no self-check).
+# Please get each of these on screen at least once, and note roughly WHEN
+# (the minute:second you see in your head is fine):
+#   a) enemies RUNNING at you (the strange feet)
+#   b) Billy walking along the BOTTOM edge of the playfield (feet in the black)
+#   c) an enemy dropping a weapon, and the weapon lying on the floor (flicker)
+#   d) some plain walking with the screen scrolling, and one fight
+# Before quitting: F7 save state near the spot that looked worst.
+env CYC_PACING_LOG=pace240.log ./build-play/dd2recomp dd2.nes --present-rate 240 --scroll-log scroll_dec3.log --oam-log oam_dec3.log
+
+# ---- 4. Tell Claude "logs are ready" ----
+# Plus: does it feel the same as before the engine change, better, or worse?
+# Any menu that skips items or changes settings by itself? (that was the pad bug)
+# A phone video of a), b) or c) helps a lot if you have one.
+
+# ---- 5. Don't commit yet ----
+# The engine move gets committed together with the first fix (step 2 of the plan).
+
+# ============================================================
+# Step 1 (Dec 3, later): fixes for the running feet and the floor weapons
+# Claude replayed your logs through the new code (tools/glide_replay.c):
+#   runner: jumped 3.4 px and froze 2 frames on every stride -> even, max 0.4 px
+#   whip and knives on the floor: swayed up to 2.3 px while scrolling -> still
+#   Billy walking: steps 3x more even; sprite "pops" over the run -37%
+# ============================================================
+
+# ---- 1. Build ----
+cd ~/Projects/DD2Recomp
+cmake --build build-play --parallel
+
+# ---- 2. Play the same stretch at 240 (logs again, for checking) ----
+# Look at: the first runners, the whip and the knives on the floor while
+# the screen moves, and Billy at the bottom edge.
+env CYC_PACING_LOG=pace240_b.log ./build-play/dd2recomp dd2.nes --present-rate 240 --scroll-log scroll_dec3b.log --oam-log oam_dec3b.log
+
+# ---- 3. The feet at the bottom: what does the plain NES picture do? ----
+# Everything off (no glide, no smoothing, 60 pictures): the NES as it is.
+# Walk Billy to the very bottom with the second group. Do his feet go into
+# the black here too? A screenshot of each (this run and run 2) helps.
+./build-play/dd2recomp dd2.nes --present-rate 0 --smooth 0 --char-smooth 0
+
+# ---- 4. Tell Claude how it looks ----
+# Running feet better? Weapons steady? Feet at the bottom: same in both runs?
+# Don't commit yet.
