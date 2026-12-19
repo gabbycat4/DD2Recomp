@@ -127,6 +127,7 @@ static uint8_t  s_snap_chr[0x2000];
 static uint8_t  s_snap_tall[NES_H];
 static uint16_t s_snap_table[NES_H];
 static uint32_t s_snap_col[16];               /* sprite palette as ARGB */
+static int      s_low = -1;                   /* end of the empty strip under the playfield (strip_end) */
 
 /* Line y continues the playfield drawn on line y - 1: same X, next Y. */
 static bool continues(int y)
@@ -302,9 +303,28 @@ static double s_phase;            /* fraction of a frame since the machine frame
  * - A sprite touching no other piece of its group (a knife lying next to an
  *   enemy's feet) is an object of its own, not part of the enemy.
  * - Two characters the list order joined (one jumping above another) are
- *   split where their matched pieces come from two previous characters. */
-enum { CS_PERIOD = 2, CS_REACH = 12, CS_MAX_GLIDE = 8, CS_MAX_SPRITES = 60,
+ *   split where their matched pieces come from two previous characters.
+ *
+ * Dec 19 (the jump bounced; same two logs):
+ * - A jump's first step is 9-10 px up. Over the old limit of 8 it was shown as
+ *   a hop, then 2 frames of standing still. Up and down now glide up to
+ *   CS_MAX_RISE; sideways stays at CS_MAX_GLIDE (bigger sideways steps are
+ *   often a pose change with one matched piece).
+ * - Landing: the crouch moves the head 8 px down while the feet stay put. The
+ *   glide followed the head and pulled the feet 8 px off the floor (and into
+ *   it on standing up). When the lowest piece stays within CS_FEET px, the
+ *   feet decide the vertical movement: the pose changes in place.
+ * - New enemies looked like a frame rate drop. Two people above one another
+ *   (the ladder) follow each other in the list without a break: one group of
+ *   18-20 pieces with two movements, no 60%, no glide, so both moved in raw
+ *   30 Hz steps. A group of CS_PAIR or more is now cut where the movement
+ *   changes (cs_cut), and the tearing check leaves two whole people alone
+ *   (CS_WHOLE pieces or more each). */
+enum { CS_PERIOD = 2, CS_REACH = 12, CS_MAX_GLIDE = 8 /* sideways */,
+       CS_MAX_RISE = 12 /* up and down */, CS_MAX_SPRITES = 60,
        CS_TOUCH = 2, CS_TOL = 1, CS_AGREE = 6 /* tenths of the matched pieces */,
+       CS_FEET = 2 /* feet that move no more than this are standing */,
+       CS_PAIR = 14 /* pieces: more than one person has */, CS_WHOLE = 8 /* pieces: a whole person */,
        CS_LAG_MAX = 4 /* largest camera step the sprites trail by a frame */ };
 typedef struct { int y, tile, attr, x, ch; int mx, my, pc; bool mv; } CsSprite;   /* mv: matched, moved mx,my, from previous character pc */
 typedef struct { double gx, gy; int t; bool ok; int from; bool split; } CsChar;   /* from: matched previous character, -1 */
@@ -333,6 +353,41 @@ static int cs_new_char(bool split)
 {
     s_cc[s_cc_n] = (CsChar){ 0, 0, 0, false, -1, split };
     return s_cc_n++;
+}
+
+/* Group c may be two people in list order: the place in the list where the
+ * second starts, or -1. Each side needs CS_WHOLE pieces or nearly, 4 matched,
+ * and 80% of those on one movement; the two movements must differ. */
+static int cs_cut(int c)
+{
+    int idx[64], n = 0, best = -1, bestn = 0;
+    for (int i = 0; i < s_cs_n; ++i) if (s_cs[i].ch == c) idx[n++] = i;
+    if (n < CS_PAIR) return -1;
+    for (int cut = CS_WHOLE - 2; cut <= n - (CS_WHOLE - 2); ++cut) {
+        int agree[2], top[2];
+        bool good = true;
+        for (int side = 0; side < 2 && good; ++side) {
+            int a0 = side ? cut : 0, a1 = side ? n : cut, m = 0;
+            agree[side] = 0; top[side] = -1;
+            for (int a = a0; a < a1; ++a) {
+                const CsSprite *p = &s_cs[idx[a]];
+                if (!p->mv) continue;
+                ++m;
+                int k = 0;
+                for (int b = a0; b < a1; ++b) {
+                    const CsSprite *q = &s_cs[idx[b]];
+                    k += q->mv && abs(q->mx - p->mx) <= CS_TOL && abs(q->my - p->my) <= CS_TOL;
+                }
+                if (k > agree[side]) { agree[side] = k; top[side] = idx[a]; }
+            }
+            good = agree[side] >= 4 && agree[side] * 10 >= m * 8;
+        }
+        if (!good) continue;
+        const CsSprite *p = &s_cs[top[0]], *q = &s_cs[top[1]];
+        if (abs(p->mx - q->mx) <= CS_TOL && abs(p->my - q->my) <= CS_TOL) continue;
+        if (agree[0] + agree[1] > bestn) { bestn = agree[0] + agree[1]; best = idx[cut]; }
+    }
+    return best;
 }
 
 static void char_frame(bool on, int dx, int dy)
@@ -413,6 +468,14 @@ static void char_frame(bool on, int dx, int dy)
                 a->ch = to;
             }
         }
+    if (s_cs_prev_valid)
+        for (int c = 0, groups = s_cc_n; c < groups; ++c) {
+            int cut = cs_cut(c);
+            if (cut < 0) continue;
+            s_cc[c].split = true;
+            int to = cs_new_char(true);
+            for (int i = cut; i < s_cs_n; ++i) if (s_cs[i].ch == c) s_cs[i].ch = to;
+        }
     if (!s_cs_prev_valid) return;                      /* nothing to match: all where the game put them */
 
     for (int c = 0; c < s_cc_n; ++c) {
@@ -439,16 +502,26 @@ static void char_frame(bool on, int dx, int dy)
         int t = prev->t + 1;
         double left = cs_left(prev, t);
         CsChar *cur = &s_cc[c];
-        if (tp->mx || tp->my) {
+        int my = tp->my;
+        if (abs(my) > CS_FEET) {                       /* feet planted: a crouch, not a move */
+            int low = -1, plow = -1;
+            for (int i = 0; i < s_cs_n; ++i)
+                if (s_cs[i].ch == c && s_cs[i].y > low) low = s_cs[i].y;
+            for (int i = 0; i < s_cs_prev_n; ++i)
+                if (s_cs_prev[i].ch == tp->pc && s_cs_prev[i].y > plow) plow = s_cs_prev[i].y;
+            int feet = (int)((low + s_wy) - (plow + s_prev_wy));
+            if (abs(feet) <= CS_FEET) my = feet;
+        }
+        if (tp->mx || my) {
             cur->gx = tp->mx + prev->gx * left;
-            cur->gy = tp->my + prev->gy * left;
+            cur->gy = my + prev->gy * left;
             cur->t = 0;
         } else {
             cur->gx = prev->ok ? prev->gx : 0;
             cur->gy = prev->ok ? prev->gy : 0;
             cur->t = t;
         }
-        cur->ok = fabs(cur->gx) <= CS_MAX_GLIDE && fabs(cur->gy) <= CS_MAX_GLIDE;
+        cur->ok = fabs(cur->gx) <= CS_MAX_GLIDE && fabs(cur->gy) <= CS_MAX_RISE;
     }
 
     /* A character the split cut in two (a body lying down, a held weapon) is
@@ -458,16 +531,19 @@ static void char_frame(bool on, int dx, int dy)
     for (int c = 0; c + 1 < listed; ++c) {
         if (s_cc[c].split || s_cc[c + 1].split || s_cc[c].ok == s_cc[c + 1].ok) continue;
         int a0 = 999, a1 = -1, ay0 = 999, ay1 = -1, b0 = 999, b1 = -1, by0 = 999, by1 = -1;
+        int na = 0, nb = 0;
         for (int i = 0; i < s_cs_n; ++i) {
             const CsSprite *q = &s_cs[i];
             int *x0 = q->ch == c ? &a0 : q->ch == c + 1 ? &b0 : NULL;
             if (!x0) continue;
+            ++*(q->ch == c ? &na : &nb);
             int *x1 = q->ch == c ? &a1 : &b1, *y0 = q->ch == c ? &ay0 : &by0, *y1 = q->ch == c ? &ay1 : &by1;
             if (q->x < *x0) *x0 = q->x;
             if (q->x + 8 > *x1) *x1 = q->x + 8;
             if (q->y < *y0) *y0 = q->y;
             if (q->y + 16 > *y1) *y1 = q->y + 16;
         }
+        if (na >= CS_WHOLE && nb >= CS_WHOLE) continue;    /* two people side by side */
         if (a1 < 0 || b1 < 0 || a0 > b1 || b0 > a1 || ay0 > by1 || by0 > ay1) continue;
         s_cc[c].ok = s_cc[c + 1].ok = false;
         s_cc[c].gx = s_cc[c].gy = s_cc[c + 1].gx = s_cc[c + 1].gy = 0;
@@ -525,6 +601,24 @@ static void char_draw(uint32_t *out, const uint8_t *op, int ow, int oh, int k, C
     }
 }
 
+/* The rows under the playfield are an empty black strip, then the HUD. The
+ * NES still shows sprites there: at the bottom edge the characters' toes stand
+ * about 3 rows in the strip. Returns the first row after it: the background is
+ * one colour and sprites are on, at most STRIP_MAX rows. */
+enum { STRIP_MAX = 8 };
+static int strip_end(void)
+{
+    int y = s_hud;
+    for (; y < NES_H && y < s_hud + STRIP_MAX; ++y) {
+        if (!(cyc_render_line_mask(y) & 0x10)) break;
+        const uint32_t *row = s_bg + y * NES_W;
+        int x = 1;
+        while (x < NES_W && row[x] == row[0]) ++x;
+        if (x < NES_W) break;
+    }
+    return y;
+}
+
 /* ---- picture ----
  * One renderer for every setting. Once per machine frame (prepare) it takes
  * the background alone (the engine's background capture) and a sprite layer:
@@ -554,6 +648,7 @@ static void prepare(void)
     }
     for (int i = 0; i < 16; ++i) s_snap_col[i] = cyc_render_color(16 + i);
     s_have_layers = s_top >= 0 && s_hud - s_top >= 8 && cyc_render_background(s_bg);
+    s_low = s_have_layers ? strip_end() : -1;
     if (!s_have_layers) return;
     int last = s_hud - 2;
     if (s_unlimit) { sprite_layer_all(s_top, last + 1); return; }
@@ -614,6 +709,7 @@ static const uint32_t *present(void *ctx, int *width, int *height)
     if (ow <= 0 || oh <= 0) return NULL;
     bool move = s_smooth == SMOOTH_PLAYFIELD;
     int last = s_hud - 2, y1 = fix ? s_hud_steady : s_hud;
+    int low = glide && s_low > y1 ? s_low : y1;    /* the glide draws the strip too */
     const uint8_t *opaque = s_bgop;
     for (int x = 0; x < ow; ++x) {
         int gx = c.left * k + x;
@@ -624,9 +720,16 @@ static const uint32_t *present(void *ctx, int *width, int *height)
     for (int y = 0; y < oh; ++y) {
         int gy = c.top * k + y, yn = gy / k;
         uint32_t *out = s_big + (size_t)y * (size_t)ow;
-        if (!layers || yn < s_top || yn >= y1) {
+        if (!layers || yn < s_top || yn >= low) {
             const uint32_t *row = native + yn * NES_W;
             for (int x = 0; x < ow; ++x) out[x] = row[s_col_native[x]];
+            continue;
+        }
+        if (yn >= y1) {                            /* the strip: empty, the sprites come below */
+            const uint32_t *bg = s_bg + yn * NES_W;
+            const uint8_t *op = opaque + yn * NES_W;
+            uint8_t *o = s_big_op + (size_t)y * (size_t)ow;
+            for (int x = 0; x < ow; ++x) { out[x] = bg[s_col_native[x]]; o[x] = op[s_col_native[x]]; }
             continue;
         }
         int moved = floordiv(gy - ky, k);
@@ -653,8 +756,11 @@ static const uint32_t *present(void *ctx, int *width, int *height)
     }
     /* Sprites down to the last playfield line, as the NES draws them (y1 - 1:
      * the line the HUD split fix fills from the line above). Dec 3: they
-     * stopped one line early (last), cutting feet at the bottom edge. */
-    if (glide) char_draw(s_big, s_big_op, ow, oh, k, c, fx, fy, s_top, y1 - 1);
+     * stopped one line early (last), cutting feet at the bottom edge.
+     * Dec 19: and on through the empty strip below. Those rows came from the
+     * NES picture, so toes standing in it moved in the game's 30 Hz steps under
+     * a gliding foot: the feet split at the edge. */
+    if (glide) char_draw(s_big, s_big_op, ow, oh, k, c, fx, fy, s_top, low - 1);
     *width = last_w = ow;
     *height = last_h = oh;
     have_last = true;
