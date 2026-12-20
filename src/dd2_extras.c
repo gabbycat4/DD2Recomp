@@ -23,6 +23,9 @@
  *                 more gently with a wider margin. The left, right and top crop grow by
  *                 the margin so no edge the game did not draw is shown; the
  *                 HUD is never shifted.
+ *                 With Character glide on, the soft camera replaces this
+ *                 smoother (dd2_soft_*): even motion, soft starts and stops,
+ *                 no hop when a fight is won. SmoothEase does nothing then.
  *
  *   No sprite limit config.ini [Game] NoSpriteLimit (default 1), or
  *                 --no-sprite-limit 0|1: the NES draws at most 8 sprites per
@@ -105,6 +108,10 @@ static long      s_frame;                     /* machine frames since power on *
 static CycHostExtras s_extras;                /* defined at the end */
 static int       s_line = 100;                /* playfield line sampled */
 static Dd2Smooth s_smx, s_smy;
+static Dd2Soft   s_sfx, s_sfy;                /* the soft camera */
+static bool      s_soft;                      /* in use for this frame's pictures */
+static int       s_step_x, s_step_y;          /* the camera's step into this frame */
+static bool      s_step_ok;                   /* ... from a frame whose picture still fits */
 static int       s_ox, s_oy;                  /* shifts for the last frame's picture */
 static int       s_prev_x = -1, s_prev_y = -1;
 static int       s_top = -1, s_hud = -1;      /* playfield rows [s_top, s_hud) */
@@ -319,15 +326,24 @@ static double s_phase;            /* fraction of a frame since the machine frame
  *   18-20 pieces with two movements, no 60%, no glide, so both moved in raw
  *   30 Hz steps. A group of CS_PAIR or more is now cut where the movement
  *   changes (cs_cut), and the tearing check leaves two whole people alone
- *   (CS_WHOLE pieces or more each). */
-enum { CS_PERIOD = 2, CS_REACH = 12, CS_MAX_GLIDE = 8 /* sideways */,
+ *   (CS_WHOLE pieces or more each).
+ *
+ * Dec 20 (the ladder looked double): a climber moves 3 px every 4 frames, the
+ *   camera every 2. A 2-frame glide moved and stood, so he bobbed on the
+ *   screen 15 times a second. The glide now lasts as long as the time since
+ *   the last step (CS_PERIOD..CS_PERIOD_MAX). Changing hands
+ *   mirrors him, so no piece matches: a whole person whose outline kept its
+ *   size has moved as the outline did. */
+enum { CS_PERIOD = 2, CS_PERIOD_MAX = 4, CS_REACH = 12, CS_MAX_GLIDE = 8 /* sideways */,
        CS_MAX_RISE = 12 /* up and down */, CS_MAX_SPRITES = 60,
        CS_TOUCH = 2, CS_TOL = 1, CS_AGREE = 6 /* tenths of the matched pieces */,
        CS_FEET = 2 /* feet that move no more than this are standing */,
        CS_PAIR = 14 /* pieces: more than one person has */, CS_WHOLE = 8 /* pieces: a whole person */,
-       CS_LAG_MAX = 4 /* largest camera step the sprites trail by a frame */ };
+       CS_REDRAWN = 4 /* px a redrawn person may have moved */,
+       CS_LAG_MAX = 8 /* largest camera step the sprites trail by a frame (8: a fight won) */ };
 typedef struct { int y, tile, attr, x, ch; int mx, my, pc; bool mv; } CsSprite;   /* mv: matched, moved mx,my, from previous character pc */
-typedef struct { double gx, gy; int t; bool ok; int from; bool split; } CsChar;   /* from: matched previous character, -1 */
+typedef struct { double gx, gy; int t; bool ok; int from; bool split;
+                 int period, rhythm; bool cont; } CsChar;   /* frames this glide takes, between steps; cont: the second half of a step */   /* from: matched previous character, -1 */
 static CsSprite s_cs[64], s_cs_prev[64];
 static CsChar   s_cc[64], s_cc_prev[64];
 static int      s_cs_n, s_cs_prev_n, s_cc_n;
@@ -339,7 +355,7 @@ static int      s_charsmooth_saved = 1, s_charsmooth = 1;
 
 static double cs_left(const CsChar *c, double t)    /* fraction of the glide still to go */
 {
-    double f = 1.0 - t / CS_PERIOD;
+    double f = 1.0 - t / (c->period ? c->period : CS_PERIOD);
     return c->ok && f > 0 ? f : 0;
 }
 
@@ -351,7 +367,7 @@ static bool cs_touch(const CsSprite *a, const CsSprite *b)
 
 static int cs_new_char(bool split)
 {
-    s_cc[s_cc_n] = (CsChar){ 0, 0, 0, false, -1, split };
+    s_cc[s_cc_n] = (CsChar){ 0, 0, 0, false, -1, split, CS_PERIOD, CS_PERIOD, false };
     return s_cc_n++;
 }
 
@@ -387,6 +403,44 @@ static int cs_cut(int c)
         if (abs(p->mx - q->mx) <= CS_TOL && abs(p->my - q->my) <= CS_TOL) continue;
         if (agree[0] + agree[1] > bestn) { bestn = agree[0] + agree[1]; best = idx[cut]; }
     }
+    return best;
+}
+
+/* A group's outline; returns its number of pieces. */
+static int cs_outline(const CsSprite *s, int n, int ch, int *x0, int *y0, int *x1, int *y1)
+{
+    int k = 0;
+    *x0 = *y0 = 999; *x1 = *y1 = -1;
+    for (int i = 0; i < n; ++i) {
+        if (s[i].ch != ch) continue;
+        ++k;
+        if (s[i].x < *x0) *x0 = s[i].x;
+        if (s[i].x > *x1) *x1 = s[i].x;
+        if (s[i].y < *y0) *y0 = s[i].y;
+        if (s[i].y > *y1) *y1 = s[i].y;
+    }
+    return k;
+}
+
+/* Group c was redrawn (mirrored): the previous character with as many pieces
+ * and the same outline size, nearest to it, and how far it moved; or -1. */
+static int cs_redrawn(int c, int *mx, int *my)
+{
+    int x0, y0, x1, y1, n = cs_outline(s_cs, s_cs_n, c, &x0, &y0, &x1, &y1), best = -1, bd = 999;
+    if (n < CS_WHOLE) return -1;
+    for (int p = 0; p < 64; ++p) {
+        int a0, b0, a1, b1, k = cs_outline(s_cs_prev, s_cs_prev_n, p, &a0, &b0, &a1, &b1);
+        if (k != n || abs((x1 - x0) - (a1 - a0)) > CS_TOL || abs((y1 - y0) - (b1 - b0)) > CS_TOL) continue;
+        int ddx = (int)((x0 + s_wx) - (a0 + s_prev_wx)), ddy = (int)((y0 + s_wy) - (b0 + s_prev_wy));
+        if (abs(ddx) > CS_REDRAWN || abs(ddy) > CS_REDRAWN) continue;
+        if (abs(ddx) + abs(ddy) < bd) { bd = abs(ddx) + abs(ddy); best = p; *mx = ddx; *my = ddy; }
+    }
+    if (best < 0) return -1;
+    /* Mirrored: the outline sits a pixel or two to the side. Not a step. */
+    int flip = 0;
+    for (int i = 0; i < s_cs_n; ++i) if (s_cs[i].ch == c) flip += s_cs[i].attr & 0x40 ? 1 : -1;
+    for (int i = 0; i < s_cs_prev_n; ++i) if (s_cs_prev[i].ch == best) flip -= s_cs_prev[i].attr & 0x40 ? 1 : -1;
+    if (abs(flip) >= n && abs(*mx) <= CS_FEET) *mx = 0;
     return best;
 }
 
@@ -482,7 +536,6 @@ static void char_frame(bool on, int dx, int dy)
         int idx[64], m = 0;
         for (int i = 0; i < s_cs_n; ++i)
             if (s_cs[i].ch == c && s_cs[i].mv) idx[m++] = i;
-        if (!m) continue;                              /* new or redrawn: where the game put it */
         int top = -1, topn = 0, topx = 0;
         for (int a = 0; a < m; ++a) {
             const CsSprite *p = &s_cs[idx[a]];
@@ -495,8 +548,15 @@ static void char_frame(bool on, int dx, int dy)
             }
             if (n > topn || (n == topn && exact > topx)) { topn = n; topx = exact; top = idx[a]; }
         }
-        if (topn * 10 < m * CS_AGREE) continue;        /* pieces disagree: two characters, or tearing */
-        const CsSprite *tp = &s_cs[top];
+        CsSprite redrawn;
+        const CsSprite *tp;
+        if (!m || topn * 10 < m * CS_AGREE) {
+            /* Redrawn, or the pieces disagree: two characters, or tearing. */
+            int mx = 0, my = 0, p = cs_redrawn(c, &mx, &my);
+            if (p < 0) continue;                       /* new: where the game put it */
+            redrawn = (CsSprite){ .mx = mx, .my = my, .pc = p, .mv = true };
+            tp = &redrawn;
+        } else tp = &s_cs[top];
         const CsChar *prev = &s_cc_prev[tp->pc];
         s_cc[c].from = tp->pc;
         int t = prev->t + 1;
@@ -516,10 +576,17 @@ static void char_frame(bool on, int dx, int dy)
             cur->gx = tp->mx + prev->gx * left;
             cur->gy = my + prev->gy * left;
             cur->t = 0;
+            /* A climber's step sometimes comes as 1 + 2 px in two frames: one
+             * step, and the rhythm goes on from its first half. */
+            cur->cont = t == 1 && prev->rhythm > CS_PERIOD && !prev->cont;
+            int since = t + (prev->cont ? 1 : 0);
+            cur->rhythm = cur->cont ? prev->rhythm : since > CS_PERIOD && since <= CS_PERIOD_MAX ? since : CS_PERIOD;
+            cur->period = cur->cont ? cur->rhythm - 1 : cur->rhythm;
         } else {
             cur->gx = prev->ok ? prev->gx : 0;
             cur->gy = prev->ok ? prev->gy : 0;
             cur->t = t;
+            cur->period = prev->period; cur->rhythm = prev->rhythm; cur->cont = prev->cont;
         }
         cur->ok = fabs(cur->gx) <= CS_MAX_GLIDE && fabs(cur->gy) <= CS_MAX_RISE;
     }
@@ -630,6 +697,51 @@ static int strip_end(void)
 static long   s_prepared = -1;    /* s_frame the layers were made for */
 static bool   s_have_layers;
 
+/* The soft camera trails the real one, so its picture reaches past what the
+ * NES drew this frame: into the 8 columns DD2 keeps blank on the left, and
+ * below the last playfield row. What belongs there was on screen a moment ago:
+ * it is taken from the last frame's picture, moved by the camera's step. With
+ * nothing to take (a new screen, changed colours) the edge is repeated. */
+enum { EXT_ROWS = 12, LEFT_BLANK = 8 };
+static uint32_t s_ext[EXT_ROWS][NES_W];                 /* the rows below the playfield's last */
+static uint8_t  s_extop[EXT_ROWS][NES_W];
+
+static void extend_background(int top, int last)
+{
+    static uint32_t pbg[(NES_H + EXT_ROWS) * NES_W];
+    static uint8_t  pop[(NES_H + EXT_ROWS) * NES_W];
+    static int      ptop, plast = -1;
+    static uint32_t pcol[16];
+    uint32_t col[16];
+    for (int i = 0; i < 16; ++i) col[i] = cyc_render_color(i);
+    bool ok = s_step_ok && plast >= 0 && !memcmp(col, pcol, sizeof col);
+    memcpy(pcol, col, sizeof col);
+    int dx = s_step_x, dy = s_step_y;
+    if (!(cyc_render_line_mask(s_line) & 0x02))
+        for (int y = top; y <= last; ++y)
+            for (int x = 0; x < LEFT_BLANK; ++x) {
+                int px = x + dx, py = y + dy;
+                size_t at = (size_t)y * NES_W + (size_t)x;
+                bool have = ok && px >= 0 && px < NES_W && py >= ptop && py <= plast + EXT_ROWS;
+                size_t from = have ? (size_t)py * NES_W + (size_t)px : 0;
+                s_bg[at]   = have ? pbg[from] : s_bg[(size_t)y * NES_W + LEFT_BLANK];
+                s_bgop[at] = have ? pop[from] : s_bgop[(size_t)y * NES_W + LEFT_BLANK];
+            }
+    for (int e = 0; e < EXT_ROWS; ++e)
+        for (int x = 0; x < NES_W; ++x) {
+            int px = x + dx, py = last + 1 + e + dy;
+            bool have = ok && px >= 0 && px < NES_W && py >= ptop && py <= plast + EXT_ROWS;
+            size_t from = have ? (size_t)py * NES_W + (size_t)px : 0, edge = (size_t)last * NES_W + (size_t)x;
+            s_ext[e][x]   = have ? pbg[from] : s_bg[edge];
+            s_extop[e][x] = have ? pop[from] : s_bgop[edge];
+        }
+    memcpy(pbg + top * NES_W, s_bg + top * NES_W, (size_t)(last + 1 - top) * NES_W * sizeof *pbg);
+    memcpy(pop + top * NES_W, s_bgop + top * NES_W, (size_t)(last + 1 - top) * NES_W);
+    memcpy(pbg + (last + 1) * NES_W, s_ext, sizeof s_ext);
+    memcpy(pop + (last + 1) * NES_W, s_extop, sizeof s_extop);
+    ptop = top; plast = last;
+}
+
 static void prepare(void)
 {
     s_prepared = s_frame;
@@ -651,6 +763,7 @@ static void prepare(void)
     s_low = s_have_layers ? strip_end() : -1;
     if (!s_have_layers) return;
     int last = s_hud - 2;
+    if (s_soft) extend_background(s_top, last);
     if (s_unlimit) { sprite_layer_all(s_top, last + 1); return; }
     sprite_layers(s_top, last + 1, false);
     for (int y = s_top; y <= last; ++y)
@@ -692,7 +805,12 @@ static const uint32_t *present(void *ctx, int *width, int *height)
     Crop c = s_crop;
     if (smooth) { c.left += s_margin; c.right += s_margin; c.top += s_margin; }
     double fx = 0, fy = 0;
-    if (smooth) {
+    if (smooth && s_soft) {
+        fx = s_sfx.off - s_sfx.vel * s_phase;
+        fy = s_sfy.off - s_sfy.vel * s_phase;
+        fx = fx < -c.right ? -c.right : fx > c.left ? c.left : fx;
+        fy = fy < -EXT_ROWS ? -EXT_ROWS : fy > c.top ? c.top : fy;
+    } else if (smooth) {
         fx = s_smx.off - s_smx.vel * s_phase;
         fy = s_smy.off - s_smy.vel * s_phase;
         fx = fx < -s_margin ? -s_margin : fx > s_margin ? s_margin : fx;
@@ -736,6 +854,10 @@ static const uint32_t *present(void *ctx, int *width, int *height)
         int by = clampi(moved, s_top, last);
         const uint32_t *bg = s_bg + by * NES_W;
         const uint8_t *op = opaque + by * NES_W;
+        if (s_soft && ky < 0 && moved > last) {    /* scrolled off below a moment ago */
+            int e = clampi(moved - last - 1, 0, EXT_ROWS - 1);
+            bg = s_ext[e]; op = s_extop[e];
+        }
         int sy = move ? moved : yn;
         bool sprites = !glide && yn <= last && sy >= s_top && sy <= last;
         if (glide) {
@@ -834,6 +956,8 @@ static void restart(void)
     dd2_smooth_set_margin(&s_smy, s_margin, s_ease);
     dd2_smooth_reset(&s_smx);
     dd2_smooth_reset(&s_smy);
+    dd2_soft_reset(&s_sfx);
+    dd2_soft_reset(&s_sfy);
     s_ox = s_oy = 0;
     s_hud_n = s_hud_head = 0;
     s_hud_steady = -1;
@@ -884,6 +1008,17 @@ static void frame_end(void *ctx)
     s_prev_y = on ? y : -1;
     s_ox = dd2_smooth_frame(&s_smx, on, dx);
     s_oy = dd2_smooth_frame(&s_smy, on, dy);
+    s_step_ok = s_soft && on && s_sfx.have && abs(dx) <= 16 && abs(dy) <= 16;
+    s_step_x = dx; s_step_y = dy;
+    s_soft = s_charsmooth && s_smooth != SMOOTH_OFF;
+    int left = s_crop.left + s_margin, right = s_crop.right + s_margin;
+    /* Little crop (Edge crop off): less room to trail, so a shorter average. */
+    bool room = left >= 9 && right >= 9;
+    dd2_soft_setup(&s_sfx, room ? 8 : 4, room ? 4 : 2, right, left);
+    dd2_soft_setup(&s_sfy, 4, s_crop.top + s_margin >= 9 ? 4 : 2, EXT_ROWS, s_crop.top + s_margin);
+    dd2_soft_frame(&s_sfx, on, dx);
+    dd2_soft_frame(&s_sfy, on, dy);
+    if (s_soft) { s_ox = (int)lround(s_sfx.off); s_oy = (int)lround(s_sfy.off); }
     char_frame(on, dx, dy);
 
     /* Now, while the machine is idle: everything this frame's pictures need.

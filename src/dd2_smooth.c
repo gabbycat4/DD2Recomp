@@ -110,3 +110,39 @@ int dd2_smooth_frame(Dd2Smooth *sm, bool visible, int dx)
     sm->vel = next - sm->s;
     return shift;
 }
+
+void dd2_soft_setup(Dd2Soft *c, int n1, int n2, int lo, int hi)
+{
+    c->n1 = n1; c->n2 = n2;           /* n1 + n2 - 1 <= DD2_SOFT_HISTORY */
+    c->lo = lo; c->hi = hi;
+}
+
+void dd2_soft_reset(Dd2Soft *c)
+{
+    c->have = false;
+    c->cam = 0; c->head = 0;
+    memset(c->hist, 0, sizeof c->hist);
+    c->s = c->off = c->vel = 0;
+}
+
+void dd2_soft_frame(Dd2Soft *c, bool visible, int dx)
+{
+    if (!visible || !c->have || dx > SNAP_STEP || dx < -SNAP_STEP) {
+        dd2_soft_reset(c);            /* screen off, first frame, or a cut */
+        c->have = visible;
+        return;
+    }
+    c->cam += dx;
+    c->head = (c->head + 1) % DD2_SOFT_HISTORY;
+    c->hist[c->head] = c->cam;
+    long sum = 0;                     /* whole numbers: exact when still, no drift */
+    for (int i = 0; i < c->n1; ++i)
+        for (int j = 0; j < c->n2; ++j)
+            sum += c->hist[(c->head - i - j + 2 * DD2_SOFT_HISTORY) % DD2_SOFT_HISTORY] - c->cam;
+    double s = c->cam + (double)sum / (c->n1 * c->n2);
+    if (s < c->cam - c->hi) s = c->cam - c->hi;
+    if (s > c->cam + c->lo) s = c->cam + c->lo;
+    c->off = c->cam - c->s;
+    c->vel = s - c->s;
+    c->s = s;
+}

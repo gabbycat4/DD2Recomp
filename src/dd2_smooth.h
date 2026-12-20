@@ -49,3 +49,26 @@ void dd2_smooth_reset(Dd2Smooth *sm);
  * at screen column x. A picture a fraction p of a frame later (between
  * machine frames) uses off - vel * p. */
 int  dd2_smooth_frame(Dd2Smooth *sm, bool visible, int dx);
+
+/* ---- the soft camera (Character glide on; Dec 20) ----
+ * The camera averaged over the game's own rhythm: a box of n1 frames, then one
+ * of n2. Walking repeats every 8 frames and 4 divides it, so both vanish; the
+ * speed ramps up and down over n1 + n2 frames and never turns back, and a jump
+ * of the camera (8 px when a fight is won) is spread out like any other step.
+ * The shown camera trails by about (n1 + n2) / 2 frames, so the picture needs
+ * rows and columns that have just left the NES screen (dd2_extras.c keeps
+ * them). In-between pictures go from the last frame's camera to this one's:
+ * nothing is guessed, so nothing is taken back. */
+enum { DD2_SOFT_HISTORY = 16 };
+typedef struct {
+    int    n1, n2;
+    int    lo, hi;                    /* the real camera minus the shown one stays in -lo..hi, px */
+    bool   have;
+    long   cam, hist[DD2_SOFT_HISTORY];
+    int    head;
+    double s;                         /* the shown camera at this frame's end */
+    double off, vel;                  /* shift = off - vel * p, p = 0..1 through the frame */
+} Dd2Soft;
+void dd2_soft_setup(Dd2Soft *c, int n1, int n2, int lo, int hi);
+void dd2_soft_reset(Dd2Soft *c);
+void dd2_soft_frame(Dd2Soft *c, bool visible, int dx);
