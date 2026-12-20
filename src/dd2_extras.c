@@ -698,47 +698,45 @@ static long   s_prepared = -1;    /* s_frame the layers were made for */
 static bool   s_have_layers;
 
 /* The soft camera trails the real one, so its picture reaches past what the
- * NES drew this frame: into the 8 columns DD2 keeps blank on the left, and
+ * NES drew this frame: into the 8 columns DD2 keeps blank on the left, beyond
+ * both sides (running into the 8 px jump of a fight won trails 17 px) and
  * below the last playfield row. What belongs there was on screen a moment ago:
- * it is taken from the last frame's picture, moved by the camera's step. With
+ * it is taken from the last frame's canvas, moved by the camera's step. With
  * nothing to take (a new screen, changed colours) the edge is repeated. */
-enum { EXT_ROWS = 12, LEFT_BLANK = 8 };
-static uint32_t s_ext[EXT_ROWS][NES_W];                 /* the rows below the playfield's last */
-static uint8_t  s_extop[EXT_ROWS][NES_W];
+enum { EXT_ROWS = 12, EXT_COLS = 12, LEFT_BLANK = 8, CANVAS_W = NES_W + 2 * EXT_COLS };
+static uint32_t s_cv[2][NES_H + EXT_ROWS][CANVAS_W];    /* this frame's and the last one's */
+static uint8_t  s_cvop[2][NES_H + EXT_ROWS][CANVAS_W];
+static int      s_cvi;
 
 static void extend_background(int top, int last)
 {
-    static uint32_t pbg[(NES_H + EXT_ROWS) * NES_W];
-    static uint8_t  pop[(NES_H + EXT_ROWS) * NES_W];
     static int      ptop, plast = -1;
     static uint32_t pcol[16];
     uint32_t col[16];
     for (int i = 0; i < 16; ++i) col[i] = cyc_render_color(i);
     bool ok = s_step_ok && plast >= 0 && !memcmp(col, pcol, sizeof col);
     memcpy(pcol, col, sizeof col);
-    int dx = s_step_x, dy = s_step_y;
-    if (!(cyc_render_line_mask(s_line) & 0x02))
-        for (int y = top; y <= last; ++y)
-            for (int x = 0; x < LEFT_BLANK; ++x) {
-                int px = x + dx, py = y + dy;
-                size_t at = (size_t)y * NES_W + (size_t)x;
-                bool have = ok && px >= 0 && px < NES_W && py >= ptop && py <= plast + EXT_ROWS;
-                size_t from = have ? (size_t)py * NES_W + (size_t)px : 0;
-                s_bg[at]   = have ? pbg[from] : s_bg[(size_t)y * NES_W + LEFT_BLANK];
-                s_bgop[at] = have ? pop[from] : s_bgop[(size_t)y * NES_W + LEFT_BLANK];
+    int old = s_cvi, now = s_cvi = !s_cvi;
+    int first = cyc_render_line_mask(s_line) & 0x02 ? 0 : LEFT_BLANK;   /* the first column drawn */
+    for (int y = top; y <= last + EXT_ROWS; ++y) {
+        uint32_t *to = s_cv[now][y];
+        uint8_t *top_ = s_cvop[now][y];
+        int drawn = y <= last ? y : last, py = y + s_step_y;
+        const uint32_t *bg = s_bg + drawn * NES_W;
+        const uint8_t *op = s_bgop + drawn * NES_W;
+        bool row = ok && py >= ptop && py <= plast + EXT_ROWS;
+        for (int x = -EXT_COLS; x < NES_W + EXT_COLS; ++x) {
+            int at = x + EXT_COLS, px = at + s_step_x;
+            if (y <= last && x >= first && x < NES_W) {
+                to[at] = bg[x]; top_[at] = op[x];
+            } else if (row && px >= 0 && px < CANVAS_W) {
+                to[at] = s_cv[old][py][px]; top_[at] = s_cvop[old][py][px];
+            } else {
+                int e = clampi(x, first, NES_W - 1);
+                to[at] = bg[e]; top_[at] = op[e];
             }
-    for (int e = 0; e < EXT_ROWS; ++e)
-        for (int x = 0; x < NES_W; ++x) {
-            int px = x + dx, py = last + 1 + e + dy;
-            bool have = ok && px >= 0 && px < NES_W && py >= ptop && py <= plast + EXT_ROWS;
-            size_t from = have ? (size_t)py * NES_W + (size_t)px : 0, edge = (size_t)last * NES_W + (size_t)x;
-            s_ext[e][x]   = have ? pbg[from] : s_bg[edge];
-            s_extop[e][x] = have ? pop[from] : s_bgop[edge];
         }
-    memcpy(pbg + top * NES_W, s_bg + top * NES_W, (size_t)(last + 1 - top) * NES_W * sizeof *pbg);
-    memcpy(pop + top * NES_W, s_bgop + top * NES_W, (size_t)(last + 1 - top) * NES_W);
-    memcpy(pbg + (last + 1) * NES_W, s_ext, sizeof s_ext);
-    memcpy(pop + (last + 1) * NES_W, s_extop, sizeof s_extop);
+    }
     ptop = top; plast = last;
 }
 
@@ -808,7 +806,8 @@ static const uint32_t *present(void *ctx, int *width, int *height)
     if (smooth && s_soft) {
         fx = s_sfx.off - s_sfx.vel * s_phase;
         fy = s_sfy.off - s_sfy.vel * s_phase;
-        fx = fx < -c.right ? -c.right : fx > c.left ? c.left : fx;
+        int lo = c.right + EXT_COLS, hi = c.left + EXT_COLS;
+        fx = fx < -lo ? -lo : fx > hi ? hi : fx;
         fy = fy < -EXT_ROWS ? -EXT_ROWS : fy > c.top ? c.top : fy;
     } else if (smooth) {
         fx = s_smx.off - s_smx.vel * s_phase;
@@ -833,7 +832,8 @@ static const uint32_t *present(void *ctx, int *width, int *height)
         int gx = c.left * k + x;
         s_col_native[x] = gx / k;
         s_col_moved[x] = floordiv(gx - kx, k);
-        s_col_bg[x] = clampi(s_col_moved[x], 0, NES_W - 1);
+        s_col_bg[x] = s_soft && s_have_layers && smooth ? clampi(s_col_moved[x], -EXT_COLS, NES_W + EXT_COLS - 1)
+                                                        : clampi(s_col_moved[x], 0, NES_W - 1);
     }
     for (int y = 0; y < oh; ++y) {
         int gy = c.top * k + y, yn = gy / k;
@@ -854,9 +854,9 @@ static const uint32_t *present(void *ctx, int *width, int *height)
         int by = clampi(moved, s_top, last);
         const uint32_t *bg = s_bg + by * NES_W;
         const uint8_t *op = opaque + by * NES_W;
-        if (s_soft && ky < 0 && moved > last) {    /* scrolled off below a moment ago */
-            int e = clampi(moved - last - 1, 0, EXT_ROWS - 1);
-            bg = s_ext[e]; op = s_extop[e];
+        if (s_soft && smooth) {                    /* the canvas: past the edges too */
+            int cy = ky < 0 ? clampi(moved, s_top, last + EXT_ROWS) : by;
+            bg = s_cv[s_cvi][cy] + EXT_COLS; op = s_cvop[s_cvi][cy] + EXT_COLS;
         }
         int sy = move ? moved : yn;
         bool sprites = !glide && yn <= last && sy >= s_top && sy <= last;
@@ -1014,7 +1014,7 @@ static void frame_end(void *ctx)
     int left = s_crop.left + s_margin, right = s_crop.right + s_margin;
     /* Little crop (Edge crop off): less room to trail, so a shorter average. */
     bool room = left >= 9 && right >= 9;
-    dd2_soft_setup(&s_sfx, room ? 8 : 4, room ? 4 : 2, right, left);
+    dd2_soft_setup(&s_sfx, room ? 8 : 4, room ? 4 : 2, right + EXT_COLS, left + EXT_COLS);
     dd2_soft_setup(&s_sfy, 4, s_crop.top + s_margin >= 9 ? 4 : 2, EXT_ROWS, s_crop.top + s_margin);
     dd2_soft_frame(&s_sfx, on, dx);
     dd2_soft_frame(&s_sfy, on, dy);
