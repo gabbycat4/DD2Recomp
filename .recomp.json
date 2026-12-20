@@ -4,6 +4,6 @@
   "system": "NES",
   "type": "recomp",
   "status": "complete",
-  "targets": ["Windows", "Linux"],
+  "targets": ["Linux"],
   "toolchain": "Nesrecomp"
 }

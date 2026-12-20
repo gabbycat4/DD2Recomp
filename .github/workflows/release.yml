@@ -1,9 +1,12 @@
-# Builds the downloadable game for Windows (zip) and Linux (AppImage).
+# Builds the downloadable game: a Linux AppImage, built on CachyOS.
+# (Windows and Ubuntu 22.04 builds stopped Dec 2026, as for Mega Man 2. The
+# workflow that built them is in the git history.)
 #
-# - "Run workflow" on the Actions tab: test build; the files appear as
-#   artifacts at the bottom of the run's page.
-# - Pushing a tag such as v1.0.0: the same build, published as a GitHub
-#   Release with both files attached.
+# - "Run workflow" on the Actions tab: test build; the file appears as an
+#   artifact at the bottom of the run's page.
+# Releases are built on the maintainer's CachyOS machine with
+# tools/release/make_appimage.sh (the same packaging) and uploaded with
+# gh release create, so the released file is the one that was played.
 #
 # The ROM comes from the DD2_ROM_* repository secrets
 # (tools/release/upload-rom-secret.sh). It is needed only to generate the
@@ -12,106 +15,31 @@ name: Release builds
 
 on:
   workflow_dispatch:
-  push:
-    tags: ['v*']
 
 permissions:
   contents: read
 
-env:
-  SDL_VERSION: '2.32.10'
-
 jobs:
-  windows:
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Restore the ROM from secrets
-        shell: bash
-        run: |
-          cat > rom.b64 <<'DD2_ROM_EOF'
-          ${{ secrets.DD2_ROM_0 }}
-          ${{ secrets.DD2_ROM_1 }}
-          ${{ secrets.DD2_ROM_2 }}
-          ${{ secrets.DD2_ROM_3 }}
-          ${{ secrets.DD2_ROM_4 }}
-          ${{ secrets.DD2_ROM_5 }}
-          ${{ secrets.DD2_ROM_6 }}
-          ${{ secrets.DD2_ROM_7 }}
-          DD2_ROM_EOF
-          python tools/release/restore_rom.py dd2.nes rom.b64
-          rm -f rom.b64
-
-      - name: Configure
-        shell: bash
-        run: >
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-          -DNESRECOMP_GAME_VERSION="${{ github.ref_name }}"
-          -DNESRECOMP_BUILD_REVISION="${{ github.sha }}"
-
-      - name: Build
-        run: cmake --build build --config Release --parallel
-
-      - name: Package
-        shell: bash
-        run: |
-          rm -f dd2.nes
-          out=DD2Recomp
-          mkdir -p "$out"
-          cp build/Release/dd2recomp.exe build/Release/*.dll "$out/"
-          cp -R build/Release/assets "$out/"
-          cp packaging/windows/README.txt "$out/"
-          bash tools/release/collect_licenses.sh "$out/licenses"
-          if find "$out" -iname '*.nes' | grep -q .; then echo "ROM in package" >&2; exit 1; fi
-          ls -R "$out"
-          7z a -tzip DD2Recomp-Windows-x64.zip "$out"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: DD2Recomp-Windows-x64
-          path: DD2Recomp-Windows-x64.zip
-
   linux:
-    # The oldest supported runner: the AppImage then runs on any distribution
-    # at least as new as Ubuntu 22.04 (glibc 2.35).
-    runs-on: ubuntu-22.04
+    # Built on CachyOS (rolling, current GCC, SDL3 and sdl2-compat), the same
+    # base as the machine the game is tuned on. The generic x86-64 image, not
+    # -v3: v3 code needs AVX2 and would crash on older CPUs.
+    # The AppImage needs a glibc at least as new as the image's, so it runs on
+    # current rolling distributions (CachyOS, Arch, Fedora's latest...), not
+    # on older ones such as Ubuntu 22.04/24.04.
+    runs-on: ubuntu-latest
+    container: cachyos/cachyos:latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
       - name: Install build tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            ninja-build patchelf file \
-            libgl-dev libopengl-dev libglx-dev libegl-dev libgles-dev \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
-            libxi-dev libxss-dev libxinerama-dev libxkbcommon-dev \
-            libwayland-dev wayland-protocols libdecor-0-dev libdrm-dev libgbm-dev \
-            libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev
+          pacman -Syu --noconfirm --needed \
+            git base-devel cmake ninja python patchelf file \
+            sdl3 sdl2-compat mesa libglvnd
+          git config --global --add safe.directory '*'
 
-      # A current SDL2 (better Wayland, PipeWire and controller support than
-      # Ubuntu 22.04's), built so it loads X11/Wayland/audio at run time.
-      - name: Build SDL2
-        run: |
-          git clone --depth 1 --branch "release-$SDL_VERSION" https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/SDL"
-          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl2" \
-            -DSDL_STATIC=OFF -DSDL_SHARED=ON -DSDL_TEST=OFF
-          cmake --build "$RUNNER_TEMP/SDL/build"
-          cmake --install "$RUNNER_TEMP/SDL/build"
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Restore the ROM from secrets
         shell: bash
@@ -129,13 +57,12 @@ jobs:
           python tools/release/restore_rom.py dd2.nes rom.b64
           rm -f rom.b64
 
-      # FreeType/HarfBuzz are left out (emoji stay outline glyphs) so the
-      # program needs nothing beyond SDL2, OpenGL and the C/C++ runtimes.
+      # SDL2 here is sdl2-compat (the SDL2 API on SDL3), as on the desktop:
+      # native Wayland, SDL3's renderer and frame pacing. FreeType/HarfBuzz
+      # are left out (emoji stay outline glyphs).
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/sdl2"
-          -DSDL2_DIR="$RUNNER_TEMP/sdl2/lib/cmake/SDL2"
           -DCMAKE_DISABLE_FIND_PACKAGE_Freetype=ON
           -DNESRECOMP_GAME_VERSION="${{ github.ref_name }}"
           -DNESRECOMP_BUILD_REVISION="${{ github.sha }}"
@@ -144,6 +71,7 @@ jobs:
         run: cmake --build build
 
       - name: Package AppImage
+        shell: bash
         run: |
           rm -f dd2.nes
           app=AppDir
@@ -151,16 +79,23 @@ jobs:
           cp build/dd2recomp "$app/usr/bin/"
           strip "$app/usr/bin/dd2recomp"
           cp -R build/assets "$app/usr/bin/"
-          cp -L "$RUNNER_TEMP/sdl2/lib/libSDL2-2.0.so.0" "$app/usr/lib/"
+          # sdl2-compat and the SDL3 it loads, side by side
+          cp -L /usr/lib/libSDL2-2.0.so.0 /usr/lib/libSDL3.so.0 "$app/usr/lib/"
+          patchelf --set-rpath '$ORIGIN' "$app/usr/lib/libSDL2-2.0.so.0"
           patchelf --set-rpath '$ORIGIN/../lib' "$app/usr/bin/dd2recomp"
+          mkdir -p "$app/usr/share/doc/dd2recomp"
           bash tools/release/collect_licenses.sh "$app/usr/share/doc/dd2recomp"
+          cp /usr/share/licenses/sdl3/LICENSE.txt "$app/usr/share/doc/dd2recomp/SDL3-LICENSE.txt" 2>/dev/null || true
+          cp /usr/share/licenses/sdl2-compat/LICENSE.txt "$app/usr/share/doc/dd2recomp/sdl2-compat-LICENSE.txt" 2>/dev/null || true
           cp packaging/linux/AppRun "$app/AppRun"
           chmod +x "$app/AppRun"
           cp packaging/linux/dd2recomp.desktop packaging/linux/dd2recomp.png "$app/"
           ln -s dd2recomp.png "$app/.DirIcon"
           echo "${{ github.ref_name }}-${{ github.sha }}" > "$app/VERSION"
+          chmod -R a+rX "$app"
           echo "Libraries the game needs:"
           readelf -d "$app/usr/bin/dd2recomp" | grep -E 'NEEDED|RUNPATH|RPATH'
+          echo "glibc needed: $(objdump -T "$app/usr/bin/dd2recomp" "$app/usr/lib/"*.so* | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)"
           if find "$app" -iname '*.nes' | grep -q .; then echo "ROM in package" >&2; exit 1; fi
           curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
@@ -173,7 +108,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    needs: [linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -193,4 +128,4 @@ jobs:
           gh release create "${{ github.ref_name }}" \
             --title "Double Dragon II Recompiled ${{ github.ref_name }}" \
             --notes-file packaging/RELEASE_NOTES.md \
-            dist/DD2Recomp-Windows-x64.zip dist/DD2Recomp-x86_64.AppImage
+            dist/DD2Recomp-x86_64.AppImage

@@ -5,15 +5,16 @@ with [NESRecomp](https://github.com/mstan/nesrecomp). The game's own 6502 code
 is recompiled to C and runs natively, cycle-accurate, at the speed of the
 real console, with additions the NES could never do:
 
-- **Smooth scrolling.** The camera glides instead of stepping 2 pixels on the
-  game's uneven 2,2,3,1 rhythm, horizontally and on ladders.
+- **120 / 180 / 240 pictures a second.** In-between pictures for high-refresh
+  and FreeSync / G-Sync monitors, drawn at 4x resolution so things can move a
+  quarter of a NES pixel at a time.
+- **Still softening: easy on the eyes on LED/LCD monitors.** No flash each
+  time the screen starts or stops moving ([see below](#still-softening-easy-on-the-eyes)).
+- **Soft camera.** The scenery scrolls evenly, speeds up and slows down
+  gently, and no longer hops when you win a fight.
 - **Character glide.** Billy, Jimmy and every enemy glide between the game's
-  30 Hz positions instead of hopping. Never ahead of the game, at most 1/30 s
-  behind; punches and poses happen exactly when the game shows them.
-- **120 / 180 / 240 pictures a second.** In-between pictures move the camera
-  and characters a fraction of a pixel each, for high-refresh and FreeSync /
-  G-Sync monitors. A steady 240 on a 240 Hz monitor: the next NES frame is
-  emulated on a second CPU core while the in-between pictures are shown.
+  30 Hz positions instead of hopping: walking, jumping, knocked through the
+  air, or climbing a ladder two at a time.
 - **No sprite flicker.** Every sprite is drawn every frame, in one fixed
   order (the NES can only draw 8 per line).
 - **Steady HUD line** and an **edge crop** that hides the NES's scrolling
@@ -24,20 +25,21 @@ real console, with additions the NES could never do:
 Everything above changes only the picture; the game itself runs exactly as
 on a NES. Each feature can be switched off in the menu.
 
-## What's new in 1.1
+## What's new in 1.2
 
-- **A real 240 pictures a second.** Version 1.0 managed about 180 at best;
-  at 240 it showed only ~116 unevenly spaced pictures a second. Now each NES
-  frame is emulated on a second core (new menu row **Second core**, on by
-  default) while the in-between pictures are drawn, measured at 239.7 a
-  second with one skipped picture in 100 seconds of play.
-- **Fits under a 240 Hz monitor.** Four pictures per NES frame would be 240.4
-  a second, just over the monitor's limit. At 240 the game now runs at 59.94
-  frames a second instead of 60.10 (0.26% slower, not noticeable) and the
-  sound is stretched to match, so it never crackles.
-- **Newer engine** (thread pinning, input read before the overlapped frame,
-  no leftover in-between pictures). Rewind now starts off: its snapshots made
-  the next frame late (turn it on in the menu if you want it).
+| Before | Now |
+|---|---|
+| A jump began with a hop and a stop, and the feet bounced on landing | One even movement from takeoff to landing |
+| The picture jerked when the first fight was won, worst while running | The camera glides into the next area |
+| New enemies on a ladder looked like a frame rate drop | They glide like everyone else |
+| Feet split in two at the bottom edge of the street | Feet stay in one piece |
+| Climbing a ladder could look like a double image | Much steadier |
+| One late frame could start a long stutter | It recovers at once |
+| A flash from soft to razor sharp at every stop | Gone, with still softening |
+
+Measured over 13 minutes of play at 240 pictures a second: 6 late frames out of
+48,201. The [release notes](https://github.com/gabbycat4/DD2Recomp/releases/latest)
+tell the story behind each fix.
 
 **You need your own ROM.** This repository contains no game data. You must
 supply a dump of *Double Dragon II - The Revenge (USA) (Rev 1)*; the program
@@ -48,25 +50,51 @@ checks it is the right one before it runs.
 Get the latest version from the
 [Releases page](https://github.com/gabbycat4/DD2Recomp/releases/latest):
 
-- **Windows:** `DD2Recomp-Windows-x64.zip`. Extract it, double-click
-  `dd2recomp.exe`.
 - **Linux:** `DD2Recomp-x86_64.AppImage`. Mark it executable (right-click,
-  Properties, Permissions, or `chmod +x`), then double-click it.
+  Properties, Permissions, or `chmod +x`), then double-click it. It is built
+  on CachyOS with a current SDL inside (native Wayland, better controller
+  support), so it needs a current system: CachyOS, Arch, the latest Fedora
+  and similar. On Ubuntu/Mint, build it yourself (see [Building](#building)).
+  The game keeps its settings (`config.ini`) **next to the AppImage file**, so
+  give it a folder of its own. Save states are kept in
+  `~/.local/share/DD2Recomp`.
+- **Windows:** v1.1.0's `DD2Recomp-Windows-x64.zip` stays on the
+  [Releases page](https://github.com/gabbycat4/DD2Recomp/releases); newer
+  versions are Linux only, because they could not be tested on Windows.
 
 The first time, the game asks for your ROM and checks it. No building needed.
 
-**High-refresh monitor?** A fresh download starts at 60 pictures a second
-with VSync **On** (right for ordinary 60 Hz monitors). On a 240 Hz
-FreeSync/G-Sync monitor, open the menu (**Escape**) and set **Pictures per
-second = 240** and **VSync = Off**; otherwise it will stutter.
+**Updating from 1.1 on Linux?** Put the new AppImage in the same folder as the
+old one. Your settings stay, including your picture rate: for everything new,
+set **Pictures per second** to 120 or more in the menu.
+
+## Still softening (easy on the eyes)
+
+If starting and stopping on an LED/LCD monitor gives you a flash, a blur or
+eye strain, this is for you.
+
+**Why it happens.** A CRT flashes each picture briefly, so it looks equally
+sharp moving or still. An LED/LCD *holds* each picture until the next one.
+While the screen scrolls your eyes follow the motion, and a held picture
+smears slightly: moving pixel art looks a little soft. The moment the camera
+stops, the picture snaps to razor sharp. That switch reads as a flash.
+
+**What the game does.** While the camera is still, the playfield gets a very
+light softening, close to how it looks while moving. As the camera speeds up
+it fades out, and as it slows down it fades back in, so the sharpness never
+changes suddenly. The score bar never moves, so it stays sharp.
+
+Menu **Picture -> Still softening**: Off / Light (30%) / **Medium (40%,
+default)** / Strong (50%). It changes at once, so you can compare. It needs
+120-240 pictures a second.
 
 ## Recommended settings
 
-The game starts with these already on, except two you set yourself:
-**Pictures per second** starts at 60, because only high-refresh monitors
-benefit from more, and the game opens in a window (press **F11** for
-fullscreen). In game, press **Escape** (or the right shoulder button) for the
-menu:
+A new install starts with these already on: **240 pictures a second with
+VSync off**, for a high-refresh FreeSync/G-Sync monitor. **On a 60 Hz monitor,
+set Pictures per second to 60 and turn VSync on.** The game opens in a window
+(press **F11** for fullscreen). In game, press **Escape** (or the right
+shoulder button) for the menu:
 
 | Menu | Setting | Recommended |
 |---|---|---|
@@ -74,6 +102,7 @@ menu:
 | Smooth scrolling | Character glide | **On** |
 | Smooth scrolling | Pictures per second | **240** on a 240 Hz FreeSync/G-Sync monitor (180 if you prefer it: walking is perfectly even at 240, running at 180); your monitor's rate or lower otherwise; **60 (off)** on a 60 Hz monitor |
 | Smooth scrolling | Second core | **On** (needs a CPU with 2+ cores; only used above 60) |
+| Picture | Still softening | **Medium (40%)** on an LED/LCD monitor; try Light or Strong |
 | Picture | No sprite flicker | **On** (always on while Character glide is on) |
 | Picture | Steady HUD line | **On** |
 | Picture | Edge crop | **Standard** |
@@ -81,13 +110,21 @@ menu:
 | Graphics | Integer scaling / Linear filter | **On / Off** |
 | Display | Fullscreen | On (**F11** toggles) |
 
-Settings are saved in `config.ini` beside the program.
+Settings are saved in `config.ini` beside the program (beside the AppImage
+file for the AppImage).
 
 ## Troubleshooting
 
 - **Stutters at 240:** VSync must be **Off** with FreeSync/G-Sync, and your
   desktop's adaptive sync on (KDE: Display settings, Adaptive sync =
   Always). Check that Second core is On.
+- **The game crawls:** VSync is On while the game shows 240 pictures a second.
+  Menu Graphics -> VSync Off (with FreeSync/G-Sync), or Pictures per second
+  -> 60.
+- **The AppImage won't start** on an older Linux: it needs a current system
+  (CachyOS, Arch, the latest Fedora); build it yourself on Ubuntu/Mint. If it
+  says FUSE is missing, run it with `--appimage-extract-and-run`.
+- **Wrong ROM:** the game only accepts the USA Rev 1 release.
 - **Buttons feel late:** try Second core Off and a lower picture rate, and
   tell us in an issue.
 
@@ -116,7 +153,10 @@ the game.
 **Optional, for 100% recompiled code:** a little of the game's code is copied
 into RAM at run time and runs on the built-in interpreter unless it is
 captured. `tools/capture.sh` records it (see the comments in the script);
-the game plays correctly either way.
+the game plays correctly either way. (Save states only load in a build made
+the same way: the downloads are built without it.)
+
+**Your own AppImage** (CachyOS/Arch): `bash tools/release/make_appimage.sh`.
 
 ## Controls
 
@@ -137,7 +177,7 @@ screen).
 
 Every menu setting also has an option for one run (it does not change
 `config.ini`): `--smooth 0|1|2`, `--char-smooth 0|1`, `--present-rate N`,
-`--emu-thread 0|1`, `--no-sprite-limit 0|1`, `--hud-split-fix 0|1`,
+`--emu-thread 0|1`, `--still-soft N` (0-100), `--no-sprite-limit 0|1`, `--hud-split-fix 0|1`,
 `--overscan T,B,L,R`. Developer logs: `--scroll-log FILE`, `--oam-log FILE`,
 and `CYC_PACING_LOG=file` (environment) for when every picture was shown.
 `CYC_PACE_5994=0` keeps the console's own 60.10 frames a second at 240.
@@ -148,12 +188,15 @@ The NESRecomp engine runs the recompiled game cycle by cycle. This project
 adds a presentation layer (`src/dd2_extras.c`, `src/dd2_smooth.c`) through
 the engine's `HOST_EXTRAS` interface:
 
-- the camera's real per-line scroll is read from the PPU, its speed is
-  tracked over whole cycles of the game's rhythm, and the playfield is
-  redrawn from the background alone at the smoothed position;
+- the camera's real per-line scroll is read from the PPU and averaged over
+  the game's own 8-frame rhythm, and the playfield is redrawn from the
+  background alone at that position. The shown camera trails a little, so rows
+  and columns that have just left the NES's screen are remembered;
 - DD2 writes its sprite list forwards and backwards on alternate frames (that
   is how it flickers); the list is read in one fixed order, split into
-  characters (each is written top row to bottom) and matched frame to frame;
+  characters (each is written top row to bottom) and matched frame to frame. Two people the
+  list joins are told apart by their movement, planted feet stay on the floor
+  when a pose changes, and a climber glides in his own rhythm;
 - with a picture rate above 60, the window asks for extra pictures between
   machine frames and they are drawn at 4x resolution, so a step can be a
   quarter of a NES pixel;
@@ -169,7 +212,8 @@ the engine's `HOST_EXTRAS` interface:
   [recomp-ui](https://github.com/mstan/recomp-ui) by Matthew Stanley; their
   own licences apply (see the `nesrecomp` and `recomp-ui` folders). The engine
   submodule points at a fork with window additions (in-between pictures,
-  the emulation thread and its core pinning, 59.94 pacing at 240,
+  the emulation thread and its core pinning, 59.94 pacing at 240, still
+  softening,
   display-sized windows, a VSync menu row).
 - This project's code is licensed under the PolyForm Noncommercial License
   1.0.0 (`LICENSE`): free to use, share and change; not to be sold.

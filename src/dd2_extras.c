@@ -88,9 +88,7 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
 typedef struct { int top, bottom, left, right; } Crop;
 enum { SMOOTH_OFF, SMOOTH_BACKGROUND, SMOOTH_PLAYFIELD, SMOOTH_MODES };
 
-/* Defaults (a fresh config.ini): the recommended setup in README.md, except
- * the picture rate, which stays at one per machine frame because not every
- * monitor refreshes faster than 60 Hz. */
+/* Defaults (a fresh config.ini): the recommended setup in README.md. */
 #define DD2_DEFAULT_CROP { 8, 10, 8, 8 }
 static Crop s_crop_saved = DD2_DEFAULT_CROP, s_crop = DD2_DEFAULT_CROP;   /* config.ini / in effect */
 static int  s_smooth_saved = 1, s_smooth = 1;        /* SMOOTH_BACKGROUND: scenery only */
@@ -100,6 +98,20 @@ static int  s_ease_saved, s_ease;
 static int  s_still_saved = 40, s_still = 40;      /* StillSoften: % when still, 0 off (Medium, as Ninja Gaiden) */
 static int  s_unlimit_saved = 1, s_unlimit = 1;
 static int  s_rate_saved, s_present_rate;          /* pictures per second, 0: one per frame */
+/* A FRESH config (no PresentRate yet, e.g. a new AppImage folder) starts at
+ * 240 pictures with VSync and the linear filter off, as Ninja Gaiden 2: still
+ * softening needs more than 60, and 240 with VSync on crawls. An existing
+ * config.ini keeps its own rate. The engine applies VSync every frame from its
+ * settings, so setting it at power-on works. */
+static bool s_rate_in_config, s_rate_option;
+#if defined(__GNUC__)
+/* the window's settings (cyc_sdl.c); absent in builds without a window */
+extern void cyc_host_display_set(int vsync, int integer_scale, int linear_filter) __attribute__((weak));
+#define DD2_HAVE_DISPLAY_SET (cyc_host_display_set != NULL)
+#else
+#define DD2_HAVE_DISPLAY_SET 0
+static void cyc_host_display_set(int vsync, int integer_scale, int linear_filter) { (void)vsync; (void)integer_scale; (void)linear_filter; }
+#endif
 static int  s_scale_saved = 4, s_scale = 4;        /* picture scale: the window gets the picture
                                                     * this many times the NES size, always, so
                                                     * changing PresentRate in the menu never
@@ -967,7 +979,7 @@ static void load_setting(void *ctx, const char *key, const char *value)
     else if (!strcmp(key, "OverscanRight"))  s_crop_saved.right = clampi(v, 0, CROP_MAX);
     else if (!strcmp(key, "SmoothCamera"))   s_smooth = s_smooth_saved = clampi(v, 0, SMOOTH_MODES - 1);
     else if (!strcmp(key, "HudSplitFix"))    s_split = s_split_saved = v != 0;
-    else if (!strcmp(key, "PresentRate"))    s_present_rate = s_rate_saved = clampi(v, 0, 1000);
+    else if (!strcmp(key, "PresentRate"))    { s_present_rate = s_rate_saved = clampi(v, 0, 1000); s_rate_in_config = true; }
     else if (!strcmp(key, "PresentScale"))   s_scale = s_scale_saved = clampi(v, 1, 6);
     else if (!strcmp(key, "CharSmooth"))     s_charsmooth = s_charsmooth_saved = v != 0;
     else if (!strcmp(key, "NoSpriteLimit"))  s_unlimit = s_unlimit_saved = v != 0;
@@ -1018,6 +1030,15 @@ static void restart(void)
 static void power_on(void *ctx)
 {
     (void)ctx;
+    static bool started;
+    if (!started && !s_rate_in_config) {               /* a fresh config (see s_rate_in_config) */
+        s_rate_saved = 240;
+        if (!s_rate_option) s_present_rate = 240;
+        s_extras.present_rate = (unsigned)s_present_rate;
+        if (DD2_HAVE_DISPLAY_SET) cyc_host_display_set(0, -1, 0);
+        fprintf(stderr, "[dd2] fresh settings: 240 pictures a second, VSync off\n");
+    }
+    started = true;
     s_frame = 0;
     restart();
     if (s_log) { fprintf(s_log, "# power on\n"); fflush(s_log); }
@@ -1158,7 +1179,7 @@ static bool option(void *ctx, const char *name, const char *value)
         long v = strtol(value, &end, 10);
         bool rate = name[10] == 'r';
         if (*end || v < (rate ? 0 : 1) || v > (rate ? 1000 : 6)) return false;
-        if (rate) s_present_rate = (int)v;
+        if (rate) { s_present_rate = (int)v; s_rate_option = true; }
         else s_scale = (int)v;
         s_extras.present_rate = (unsigned)s_present_rate;
         return true;

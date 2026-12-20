@@ -1,10 +1,10 @@
 #!/bin/sh
 # DD2Recomp AppImage entry point.
 #
-# The game keeps config.ini, rom.cfg (your ROM's location) and saves beside its
-# program, and an AppImage is read-only. So the program is copied once per
-# version to ~/.local/share/DD2Recomp and run from there; your settings and
-# saves in that folder are kept across updates.
+# The game keeps config.ini and rom.cfg (your ROM's location) beside the
+# AppImage file, and save states beside its program. An AppImage is read-only,
+# so the program is copied once per version to ~/.local/share/DD2Recomp and run
+# from there; the saves in that folder are kept across updates.
 HERE="$(dirname "$(readlink -f "$0")")"
 DATA="${DD2RECOMP_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/DD2Recomp}"
 VERSION="$(cat "$HERE/VERSION")"
@@ -20,4 +20,6 @@ if [ "$(cat "$DATA/VERSION" 2>/dev/null)" != "$VERSION" ] || [ ! -x "$DATA/bin/d
 fi
 
 cd "$DATA/bin" || exit 1
+# sdl2-compat loads SDL3 by name: use the bundled one beside it
+export LD_LIBRARY_PATH="$DATA/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$DATA/bin/dd2recomp" "$@"

@@ -44,8 +44,12 @@ endif()
 # addresses the recompiler should compile (no game data). capture.txt (code
 # the game copies into RAM, which holds bytes of the game) is local only: make
 # it with tools/capture.sh; without it that code runs on the interpreter.
+# Released builds leave it out (DD2_USE_CAPTURE=OFF): the engine refuses save
+# states from a build with another number of captured pieces, and every
+# download so far was built without it.
+option(DD2_USE_CAPTURE "Compile the code in capture.txt too, when it is there" ON)
 set(dd2_capture "")
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/capture.txt")
+if(DD2_USE_CAPTURE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/capture.txt")
     set(dd2_capture CAPTURE_FILE "capture.txt")
 endif()
 nesrecomp_add_cycle_game(dd2recomp

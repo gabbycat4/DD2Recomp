@@ -9,3 +9,9 @@ build-*/
 *.log
 capture.txt
 !packaging/**/*.png
+*.AppImage
+old-appimages/
+__pycache__/
+/config.ini
+/rom.cfg
+/launcher-window.ini
