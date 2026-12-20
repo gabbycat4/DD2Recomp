@@ -41,6 +41,10 @@
  *                 the smoothed camera. Draws every sprite (no 8-per-line
  *                 limit) in DD2's order. See "character glide" below.
  *
+ *   Still softening config.ini [Game] StillSoften (percent, default 40), or
+ *                 --still-soft N for one run: a very light blur while the
+ *                 camera stands still. See "still softening" below.
+ *
  *   HUD split fix config.ini [Game] HudSplitFix (default 1), --hud-split-fix
  *                 0|1: the game switches to the HUD partway along its last
  *                 playfield line, at a slightly different dot each frame, so
@@ -93,6 +97,7 @@ static int  s_smooth_saved = 1, s_smooth = 1;        /* SMOOTH_BACKGROUND: scene
 static int  s_split_saved = 1, s_split = 1;
 enum { DEFAULT_MARGIN = DD2_SMOOTH_MARGIN };
 static int  s_ease_saved, s_ease;
+static int  s_still_saved = 40, s_still = 40;      /* StillSoften: % when still, 0 off (Medium, as Ninja Gaiden) */
 static int  s_unlimit_saved = 1, s_unlimit = 1;
 static int  s_rate_saved, s_present_rate;          /* pictures per second, 0: one per frame */
 static int  s_scale_saved = 4, s_scale = 4;        /* picture scale: the window gets the picture
@@ -895,6 +900,51 @@ static void present_phase(void *ctx, double phase)
     s_phase = phase;
 }
 
+/* ---- still softening (config StillSoften, menu Picture -> Still softening) ----
+ * From Final Fantasy Mystic Quest and Ninja Gaiden 1 and 2. On an LED the
+ * picture looks a little soft while it scrolls (the eye follows the motion
+ * while each picture is held) and razor sharp the moment it stops: a small
+ * flash at every start and stop. So the standing playfield gets a very light
+ * blur (the engine's layer_soften), which fades out as the soft camera picks
+ * up speed and comes back as it slows. At most a sixth of the strength a
+ * frame; in-between pictures go from the last frame's value to this one's.
+ * Only the playfield (the HUD and text screens stay sharp), only with 120-240
+ * pictures. The engine softens pictures the graphics card puts together: DD2
+ * hands over its finished picture as one layer. Off: the plain way. */
+static const double STILL_SPEED = 0.5;        /* px a frame at which the blur is gone: a walk is 1, a climb 0.62-0.88
+                                               * (at 0.75 the blur came and went on every ladder) */
+static double s_still_prev, s_still_cur;      /* 0..1 */
+static int    s_still_end;                    /* first native row that stays sharp */
+
+static void still_frame(void)
+{
+    s_still_prev = s_still_cur;
+    double strength = s_still / 100.0, target = 0;
+    bool play = s_have_layers && s_native_ok;
+    if (play) s_still_end = s_low > s_hud ? s_low : s_hud;
+    if (play && s_present_rate > 60 && s_smooth != SMOOTH_OFF) {
+        double vx = fabs(s_soft ? s_sfx.vel : s_smx.vel), vy = fabs(s_soft ? s_sfy.vel : s_smy.vel);
+        target = strength * (1.0 - fmin(1.0, fmax(vx, vy) / STILL_SPEED));
+    }
+    double lim = strength > 0 ? strength / 6.0 : 1.0, d = target - s_still_cur;
+    s_still_cur += d > lim ? lim : d < -lim ? -lim : d;
+    if (s_still_cur < 0.001) s_still_cur = 0;
+}
+
+static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int *height)
+{
+    if (max < 1 || s_present_rate <= 60 || (!s_still && s_still_cur <= 0 && s_still_prev <= 0)) return 0;
+    const uint32_t *pic = present(ctx, width, height);
+    if (!pic) return 0;
+    layers[0] = (CycLayer){ .pixels = pic, .width = *width, .height = *height, .stride = *width,
+                            .slot = 0, .version = 0 /* new every time */, .scale = 1.0f };
+    int top = s_crop.top + (s_smooth != SMOOTH_OFF ? s_margin : 0), end = (s_still_end - top) * s_scale;
+    s_extras.layer_soften = end > 0 ? (float)(s_still_prev + (s_still_cur - s_still_prev) * s_phase) : 0.0f;
+    s_extras.layer_soften_top = 0;
+    s_extras.layer_soften_bottom = end > 0 ? end : 0;
+    return 1;
+}
+
 /* ---- settings ---- */
 static bool parse_crop(const char *s, Crop *out)
 {
@@ -923,6 +973,7 @@ static void load_setting(void *ctx, const char *key, const char *value)
     else if (!strcmp(key, "NoSpriteLimit"))  s_unlimit = s_unlimit_saved = v != 0;
     else if (!strcmp(key, "SmoothEase"))     s_ease = s_ease_saved = v != 0;
     else if (!strcmp(key, "SmoothMargin"))   s_margin = s_margin_saved = clampi(v, 1, DD2_SMOOTH_MARGIN_MAX);
+    else if (!strcmp(key, "StillSoften"))    s_still = s_still_saved = clampi(v, 0, 100);
     else if (!strcmp(key, "EmuThread"))      s_thread = s_thread_saved = v != 0;
     s_crop = s_crop_saved;
 }
@@ -942,6 +993,7 @@ static void save_settings(void *ctx, FILE *f)
     fprintf(f, "CharSmooth = %d\n", s_charsmooth_saved);
     fprintf(f, "PresentRate = %d\n", s_rate_saved);
     fprintf(f, "PresentScale = %d\n", s_scale_saved);
+    fprintf(f, "StillSoften = %d\n", s_still_saved);
     fprintf(f, "EmuThread = %d\n", s_thread_saved);
 }
 
@@ -1025,6 +1077,7 @@ static void frame_end(void *ctx)
      * The window reads present_from_snapshot before it starts the next
      * frame, so the promise always matches what prepare() copied. */
     prepare();
+    still_frame();
     s_extras.present_from_snapshot = s_thread && s_present_rate > 60 && s_native_ok;
 
     if (s_oam_log) {
@@ -1071,6 +1124,7 @@ static const CycHostOption s_options[] = {
     { "--present-scale", true, "K: picture scale 1-6 (default 4; 1 = the NES size, whole-pixel motion only)" },
     { "--char-smooth",   true, "0|1: glide characters between the game's 30 Hz positions" },
     { "--no-sprite-limit", true, "0|1: also draw the sprites the 8-per-line limit drops (no flicker)" },
+    { "--still-soft",    true, "N: still softening in percent for this run (default 40, 0 off)" },
     { "--emu-thread",    true, "0|1: emulate the next frame on a second core above 60 pictures (default 1)" },
 };
 
@@ -1116,6 +1170,13 @@ static bool option(void *ctx, const char *name, const char *value)
         s_margin = (int)v;
         return true;
     }
+    if (!strcmp(name, "--still-soft")) {
+        char *end;
+        long v = strtol(value, &end, 10);
+        if (end == value || *end || v < 0 || v > 100) return false;
+        s_still = (int)v;
+        return true;
+    }
     if (!strcmp(name, "--emu-thread")) {
         if (strcmp(value, "0") && strcmp(value, "1")) return false;
         s_thread = value[0] == '1';
@@ -1154,6 +1215,8 @@ static const char *const SMOOTH_CHOICES[] = { "Off", "Scenery only", "Scenery an
 static const char *const RATE_CHOICES[] = { "60 (off)", "120", "180", "240" };
 static const int RATE_VALUES[] = { 0, 120, 180, 240 };
 static const char *const CROP_CHOICES[] = { "Off", "Standard", "More", "Custom (config.ini)" };
+static const char *const STILL_CHOICES[] = { "Off", "Light (30%)", "Medium (40%)", "Strong (50%)" };
+static const int STILL_VALUES[] = { 0, 30, 40, 50 };
 static const Crop CROP_PRESETS[] = { { 0, 0, 0, 0 }, { 8, 10, 8, 8 }, { 12, 12, 12, 12 } };
 
 static const RecompRuntimeUiItem s_menu[] = {
@@ -1180,6 +1243,11 @@ static const RecompRuntimeUiItem s_menu[] = {
     { "dd2.hudfix", "Picture", "Steady HUD line",
       "Stops the black notch above the HUD from shaking.",
       RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL },
+    { "dd2.still", "Picture", "Still softening",
+      "For LED/LCD monitors: while the screen stands still, the playfield is softened very slightly; it fades "
+      "out as the camera speeds up and back in as it slows, so starting and stopping no longer flashes from "
+      "soft to razor sharp. The score bar stays sharp. Needs 120-240 pictures a second and Camera smoothing.",
+      RECOMP_RUNTIME_UI_CHOICE, 0, 3, 1, STILL_CHOICES, 4, STILL_VALUES },
     { "dd2.crop", "Picture", "Edge crop",
       "Hides the screen edges where the NES draws scrolling garbage. Standard: 8 pixels (10 at the bottom).",
       RECOMP_RUNTIME_UI_CHOICE, 0, 3, 1, CROP_CHOICES, 4, NULL },
@@ -1206,6 +1274,10 @@ static int menu_get(void *ctx, const RecompRuntimeUiItem *it, int *out)
         *out = 0;
         for (int i = 0; i < 4; ++i) if (RATE_VALUES[i] == s_present_rate) *out = RATE_VALUES[i];
     }
+    else if (key_is(it, "dd2.still")) {
+        *out = 40;
+        for (int i = 0; i < 4; ++i) if (STILL_VALUES[i] == s_still) *out = STILL_VALUES[i];
+    }
     else if (key_is(it, "dd2.thread")) *out = s_thread;
     else if (key_is(it, "dd2.unlimit")) *out = s_unlimit || s_charsmooth;
     else if (key_is(it, "dd2.hudfix")) *out = s_split;
@@ -1223,6 +1295,7 @@ static int menu_set(void *ctx, const RecompRuntimeUiItem *it, int v)
         s_present_rate = s_rate_saved = clampi(v, 0, 1000);
         s_extras.present_rate = (unsigned)s_present_rate;
     }
+    else if (key_is(it, "dd2.still")) s_still = s_still_saved = clampi(v, 0, 100);
     else if (key_is(it, "dd2.thread")) s_thread = s_thread_saved = v != 0;
     else if (key_is(it, "dd2.unlimit")) s_unlimit = s_unlimit_saved = v != 0;
     else if (key_is(it, "dd2.hudfix")) s_split = s_split_saved = v != 0;
@@ -1239,6 +1312,7 @@ static int menu_enabled(void *ctx, const RecompRuntimeUiItem *it)
     (void)ctx;
     if (key_is(it, "dd2.unlimit")) return !s_charsmooth;  /* glide always draws every sprite */
     if (key_is(it, "dd2.thread")) return s_present_rate > 60;
+    if (key_is(it, "dd2.still")) return s_present_rate > 60 && s_smooth != SMOOTH_OFF;
     return 1;
 }
 
@@ -1256,6 +1330,7 @@ static const RecompRuntimeUiCallbacks s_menu_callbacks = {
 
 static CycHostExtras s_extras = {
     .present       = present,
+    .present_layers = present_layers,
     .load_setting  = load_setting,
     .save_settings = save_settings,
     .power_on      = power_on,
